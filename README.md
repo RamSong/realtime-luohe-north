@@ -1,144 +1,277 @@
 # 云游校园 · 联机服务
 
-[主项目 · 漯河高中北校区](https://github.com/aadsw/luohe-north-campus) · [服务配置](#配置与密钥) · [部署与升级](#部署排空和升级) · [验收记录](ACCEPTANCE.md)
+[主项目](https://github.com/aadsw/luohe-north-campus) · [架构设计](#架构设计) · [快速开始](#快速开始) · [启动联机服务](#启动联机服务) · [运行与调试](#运行与调试) · [部署与升级](#部署与升级) · [验收记录](ACCEPTANCE.md)
 
-这是 [云游校园](https://lhgzbxq.online/) 的独立 Go 联机服务。主项目需要仓库访问权限，提供网页、Node.js 业务核心与 SQLite 持久化。这里负责 WebSocket 接入、房间和附近玩家同步，可单独构建、测试和部署。主项目通过 `Server/realtime/` 引用经过联调的提交。
+`campus-realtime` 是漯河高中北校区「云游校园」的 Go 实时服务。每个进程承载一条线路，负责玩家入场、移动校验、附近人物可见性和校门同步。多条线路共用一个 Node.js 主核心，各自独立运行。
 
-| 入口 | 职责 |
+| 运行模型 | 通信协议 | 房间时钟 | 单线容量 | 状态存储 |
+| --- | --- | --- | --- | --- |
+| 单进程、单房间 | WebSocket · `campus.rt.v1` | 10 Hz | 默认 32 人，最多 64 人 | 进程内存 |
+
+只需本仓库即可[构建和自测](#快速开始)。接入真实校园需要主项目的访问权限和已登记的线路。主项目通过 `Server/realtime/` Git 子模块固定经过联调的服务版本。
+
+## 架构设计
+
+### 系统边界
+
+```mermaid
+flowchart TB
+    B["浏览器 · 大厅与三维场景"]
+    N["Node.js 主核心"]
+    S[("SQLite 与私有图片目录")]
+    subgraph RT["独立联机线路"]
+        A["Go 实例 A · 房间 A"]
+        C["Go 实例 B · 房间 B"]
+    end
+    B -->|"HTTPS · 登录、留言、选线与领票"| N
+    N -->|"读写业务数据"| S
+    B <-->|"WSS · 选择 A 时"| A
+    B <-->|"WSS · 选择 B 时"| C
+    A -->|"内部 HTTPS · 世界、心跳与验票"| N
+    C -->|"内部 HTTPS · 世界、心跳与验票"| N
+```
+
+- **主核心**管理账号、留言、照片和线路登记，签发一次性入场票，决定授权是否续期。即使所有线路都停机，主站仍可提供本地漫游和在线留言。
+- **联机服务**只维护本线路的连接、租约、姿态、可见集合和门开度。线路之间不复制坐标，玩家换线时重新领票。进程重启后，旧房间状态随之释放。
+- **浏览器**加载地图，完成精细碰撞检测、视角控制和远端人物插值。只有选中的线路接收移动数据。账号 Cookie 留在主站，Go 无需访问主站数据库、模型或用户图片。
+
+### 入场与授权
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器
+    participant N as Node.js 主核心
+    participant G as Go 联机服务
+    G->>N: GET /internal/rt/v1/world
+    N-->>G: mapId、边界、出生点和传送点
+    G->>N: POST /internal/rt/v1/heartbeat
+    N-->>G: 席位上限、维护状态、撤销列表
+    G->>G: 房间应用心跳结果，进入就绪状态
+    B->>N: GET /api/rt/servers
+    N-->>B: 线路目录与地图版本
+    Note over B: 选线并完成同版地图加载
+    B->>N: POST /api/rt/tickets
+    N-->>B: 线路地址与一次性票据
+    B->>G: WebSocket /v1/ws，首帧 join
+    G->>N: POST /internal/rt/v1/consume
+    N-->>G: 授权、租约、昵称与出生点
+    G->>G: 复核启动代次、资格与剩余席位
+    alt 接纳成功
+        G-->>B: welcome、可见人物信息、首份全量快照
+        B->>G: MOVE、warp 或 resync
+        G-->>B: 位置快照与控制消息
+    else 席位已满
+        G-->>B: FULL，关闭码 4503
+    end
+```
+
+**领票不预留席位。** 票据有效期为 20 秒，绑定会话、线路和启动代次。Go 核对 `mapId` 后只消费一次票据，内部请求超时为 2 秒。消费结果不明时不重放原请求。房间按顺序处理接纳，因而多人竞争最后一席时只有一人能加入。
+
+`serverId` 标识线路，`bootId` 标识本次启动，`mapId` 标识世界版本。主核心用 `subject` 和递增的 `grant` 区分同一账号的新旧授权。房间为每次接纳分配短编号 `pid`，仅在本线路内使用。
+
+| 时间 | 行为 |
 | --- | --- |
-| [服务程序](cmd/rt/) | 启动线路、读取配置、处理排空和停机信号 |
-| [核心通信](internal/core/) | 获取世界、上报心跳、消费一次性票据 |
-| [实时连接](internal/transport/) · [房间](internal/room/) | 接入与限流、移动校验、楼层与距离筛选、门同步 |
-| [协议](internal/wire/) · [跨语言样本](testdata/campus-rt-v1.json) | 编解码与主项目一致的 `campus.rt.v1` 数据帧 |
+| 启动时及每 10 秒 | Go 向主核心发送心跳，携带本轮租约列表，处理续期、撤销和排空指令 |
+| 最近一次有效心跳距今 20 秒 | Go 停止接纳新连接，`/readyz` 返回 503 |
+| 主核心连续 25 秒未收到心跳 | 主站将线路标记为离线，停止为该线路发票 |
+| 单个租约 30 秒未续期 | Go 关闭对应连接。已撤销的授权可在心跳处理时提前失效 |
 
-每个实例拥有一个内存房间，最多 64 人，10 Hz 模拟与广播。重启后玩家重新领票，位置和旧租约不会从磁盘恢复。
+### 并发与同步
 
-## 本机运行
+[房间主循环](internal/room/room.go)是玩家状态的唯一写入者。网络读写和核心请求在主循环之外完成。每 100 毫秒，房间先应用续期与撤销结果，移除失效连接，再处理入场、控制指令和移动，最后计算门开度、可见集合并广播。
 
-安装 Go 1.27.3，Linux 竞态测试还需要 C 编译器。在本模块根目录执行以下命令。独立模块不需要父目录的工作区或文件。
+| 设计 | 实现与取舍 |
+| --- | --- |
+| 移动校验 | 校验地图边界、飞行权限、水平与垂直位移。位移预算最多累积 300 毫秒，走跑输入停止 500 毫秒后转为静止 |
+| 附近人物 | 按三维距离筛选，60 米内进入、超过 68 米退出，减少边界抖动。已识别的不同室内楼层相互隔离 |
+| 传送与纠正 | `reset` 递增位置代次 `rev`，保留已确认序号 `ack`，随后发送全量快照。旧代次的位置包会被丢弃 |
+| 慢连接 | 每个连接保留最新一份待发位置批次，覆盖旧批次时改发全量。控制消息按序发送，待发上限 256 条，超限断开 |
+| 容量 | 实际上限取本机与主核心配置的较小值。下调上限时保留在场玩家，席位释放后再接纳新人 |
+
+### 通信协议
+
+客户端以 `campus.rt.v1` 子协议连接 `/v1/ws`。服务核对唯一的 `Origin`，拒绝查询参数。升级后 5 秒内须发送 JSON 首帧 `join`，字段为 `t`、`v`、`ticket`、`mapId`。票据仅放在首帧。客户端收到包含本人的首份全量快照后再开始移动。
+
+低频控制消息使用 JSON，高频姿态使用小端序二进制。下表的大小只计算应用层载荷。
+
+| 方向 | 类型 | 布局 | 字节数 |
+| --- | --- | --- | ---: |
+| 上行 | `0x01` MOVE | 类型、`seq`、`rev`、姿态 | 15 |
+| 下行 | `0x81` 变化批 / `0x82` 全量 | 类型、`tick`、`ack`、门开度、记录数，再接 N 条记录 | 9 + 15 × N |
+| 下行记录 | 单个玩家 | `pid`、`rev`、姿态、楼层 | 15 |
+
+姿态包含脚底坐标、水平角、俯仰角和动作。X 向东、Y 向上、Z 向南，米转厘米时四舍五入，恰好一半时远离零。仅在二进制编码时给 Z 加 20,000 厘米，解码后扣回。水平角一圈为 65,536 单位，俯仰角以弧度乘 64 量化。楼层 `0–3` 对应一至四楼，`254` 表示室外，`255` 表示过渡或空中。
+
+`seq` 从 1 开始，按 16 位半区间规则处理回绕。客户端移动时每秒最多发送 10 帧，静止时停止重复上报。服务每秒至少发送一次全量快照，64 条记录共 969 字节。字段类型、边界和跨语言样本见[编解码器](internal/wire/binary.go)与[协议夹具](testdata/campus-rt-v1.json)。
+
+## 快速开始
+
+以下命令以 Linux 和 POSIX shell 为例。使用 [go.mod](go.mod) 指定的 Go 1.27.3 或兼容更新版。竞态检测还需 C 编译器。
 
 ```sh
+git clone https://github.com/RamSong/realtime-luohe-north.git
+cd realtime-luohe-north
 export GOWORK=off
 go mod download
 go mod verify
-go vet ./...
-go test ./...
-go test -race ./...
-go test -run '^$' -bench . -benchmem ./internal/wire ./internal/room
+go test -count=1 ./...
 CGO_ENABLED=0 go build -buildvcs=false -trimpath -o campus-realtime ./cmd/rt
 ./campus-realtime --version
 ```
 
-### 没有业务核心时
+版本输出应包含 `campus.rt.v1`。已经通过主项目拉取子模块时，进入 `Server/realtime/`，从 `export GOWORK=off` 开始执行。
 
-以下测试会自动生成一次性机器凭据、合成身份和临时票，启动 `httptest` 回环核心及独立的 Go 监听器，结束时清理连接。无需启动其他服务或提供配置。模拟器只被测试引用，生产程序始终核验票。
+**没有主项目访问权限时**，下面的集成测试会启动回环模拟核心、真实 WebSocket 服务和测试客户端。测试自动创建临时身份与凭据，无需 `.env`，结束后关闭监听器。
 
 ```sh
 go test -count=1 -v -run '^TestT0' ./internal/transport
-go test -count=1 -v ./internal/core ./internal/room ./cmd/rt
-go test -run '^$' -fuzz=FuzzDecode -fuzztime=15s ./internal/wire
-CAMPUS_LOAD=1 go test -v -count=1 -run '^TestCapacity$' ./internal/room
-CAMPUS_LOAD=1 go test -v -count=1 -run '^TestLoopbackLoad$' ./internal/transport
-sha256sum testdata/campus-rt-v1.json
 ```
 
 ## 启动联机服务
 
-先在主核心登记线路，准备独立的机器密钥。复制 [`.env.example`](.env.example) 为本模块的 `.env`，填写网站源、核心内网地址、线路 ID 和密钥文件路径。不要复制主项目的 `.env`。从本模块根目录启动编译好的程序，在另一终端检查就绪状态。
+### 1. 登记线路
+
+在主项目中按[节点配置说明](https://github.com/aadsw/luohe-north-campus/blob/main/docs/operations.md#增减联机线路)启用 `REALTIME_ENABLED=true`，配置 `REALTIME_NODES_FILE`。每条线路使用独立 ID、监听地址、对外 WebSocket 地址和机器密钥。真实服务启动后需要核心确认世界参数并接受心跳，单独运行程序无法提供已授权的多人房间。
+
+本机联调可按下表配置第一条线路。主核心设置 `HOST=localhost`，浏览器从 `http://localhost:4186` 访问。WebSocket 用 `127.0.0.1`，避免浏览器把主站 Cookie 发给联机服务。只换端口无法隔离 Cookie。
+
+| 主核心登记项 | Go 配置 | 本机示例 |
+| --- | --- | --- |
+| `id` | `SERVER_ID` | `north-01` |
+| `url` | `LISTEN_ADDR` | 浏览器访问 `ws://127.0.0.1:8080/v1/ws`，Go 监听 `127.0.0.1:8080` |
+| `keyFile` | `NODE_KEY_FILE` | 两端文件内容相同，各自使用本机路径 |
+| `limit` | `MAX_PLAYERS` | `32` |
+
+### 2. 配置并运行
+
+在 Go 仓库根目录按 [`.env.example`](.env.example) 创建本服务专用的 `.env`。下面是上表对应的回环配置。请将密钥路径换为已分发的实际文件路径。
+
+```dotenv
+SERVER_ID=north-01
+LISTEN_ADDR=127.0.0.1:8080
+ALLOWED_ORIGIN=http://localhost:4186
+CORE_ORIGIN=http://localhost:4186
+NODE_KEY_FILE=/run/secrets/north-01
+MAX_PLAYERS=32
+LOG_LEVEL=info
+```
 
 ```sh
 ./campus-realtime --env-file .env
 ```
 
-```sh
-curl -fsS http://127.0.0.1:8080/healthz
-curl -fsS http://127.0.0.1:8080/readyz
-```
-
-`/healthz` 验证进程存活，`/readyz` 返回 200 后再开放线路。客户端从主站登录、获取一次性票据，通过 `/v1/ws` 加入。两个探针均只供内部监控。
-
-### 与已登记的本机核心联调
-
-核心和网页都使用 `http://localhost:4186`，在核心侧设置 `HOST=localhost`，登录 Cookie 限业务主机。分别准备两份与核心登记内容配对的测试密钥。用以下命令在两个终端启动，密钥路径按本机分发位置调整。
-
-```sh
-ALLOWED_ORIGIN=http://localhost:4186 CORE_ORIGIN=http://localhost:4186 \
-SERVER_ID=north-01 LISTEN_ADDR=127.0.0.1:8080 NODE_KEY_FILE=/run/secrets/north-01 \
-./campus-realtime
-
-ALLOWED_ORIGIN=http://localhost:4186 CORE_ORIGIN=http://localhost:4186 \
-SERVER_ID=north-02 LISTEN_ADDR=127.0.0.1:8081 NODE_KEY_FILE=/run/secrets/north-02 \
-./campus-realtime
-```
-
-| 线路 | 浏览器连接 | 内部探针 |
-| --- | --- | --- |
-| `north-01` | `ws://127.0.0.1:8080/v1/ws` | `http://127.0.0.1:8080/readyz` |
-| `north-02` | `ws://127.0.0.1:8081/v1/ws` | `http://127.0.0.1:8081/readyz` |
-
-不要把上述 WebSocket 主机换为 `localhost`。浏览器按主机隔离 Cookie，端口不同仍可能携带业务会话。集成测试用合成主机 Cookie 验证两条线路均收不到它。生产网站使用独立业务主机，反代再移除 Cookie 和外来机器头。
-
-## 配置与密钥
-
-`./campus-realtime --env-file /etc/campus-realtime/north-01.env` 显式指定配置文件。默认只检查当前工作目录的 `.env`，可完全依赖进程变量。相同键以进程环境为准。模板见 [`.env.example`](.env.example)。支持空行、整行 `#` 注释和逐行 `KEY=value`，可使用一对单引号或双引号。不执行 shell、不展开变量，拒绝未知键、重复键和缺失的显式文件。相对密钥路径从工作目录解析。
-
-| 键 | 规则 |
+| 变量 | 约束与默认值 |
 | --- | --- |
-| `SERVER_ID` | 与核心预登记 ID 完全相同，匹配 `^[a-z][a-z0-9-]{0,31}$` |
-| `LISTEN_ADDR` | 默认 `127.0.0.1:8080`。容器监听全部网卡时需另设访问控制 |
-| `ALLOWED_ORIGIN` | 唯一、完整、逐字匹配的 HTTPS 网站源，不带路径、斜杠、凭据或查询 |
-| `CORE_ORIGIN` | 固定 HTTPS 核心源，验证系统 CA，禁跟随重定向。两个源仅在回环主机允许 HTTP |
-| `NODE_KEY_FILE` | 每线路独立的普通文件，使用至少 32 个随机字节的无填充 Base64URL 文本，仅允许末尾换行。文件上限 4096 B |
-| `MAX_PLAYERS` | 1–64，默认 32，生效值取本机与核心的较小值。下调后在场者保留，满员仍就绪 |
+| `SERVER_ID` | 必填，匹配 `^[a-z][a-z0-9-]{0,31}$`，与核心登记值相同 |
+| `LISTEN_ADDR` | 默认 `127.0.0.1:8080`，使用 IP 或 `localhost` 加端口 |
+| `ALLOWED_ORIGIN` | 必填，浏览器所在网站的完整源，逐字匹配，不含路径或末尾斜杠 |
+| `CORE_ORIGIN` | 必填，主核心内部接口所在的源，不含 `/internal/rt/v1/`。验证系统 CA，拒绝重定向 |
+| `NODE_KEY_FILE` | 必填，最多 4096 字节的普通文件，内容为至少 32 个随机字节的无填充 Base64URL 编码，可带末尾换行 |
+| `MAX_PLAYERS` | `1–64`，默认 `32` |
 | `LOG_LEVEL` | `debug`、`info`、`warn` 或 `error`，默认 `info` |
 
-由部署人员通过受控渠道给核心和对应实例分发同一份凭据。建议服务用户独占 `0400`，或 `root:campus-rt` 配 `0440`，仅给必要目录遍历权限。真实配置、私钥、票、日志和构建产物放在版本控制之外。轮换密钥时先排空，协调更新配对文件并重启。服务不热读密钥。不要在终端参数、URL、工单或日志中粘贴密钥、票或首帧。
+配置优先级为进程变量、配置文件、默认值。省略 `--env-file` 时只尝试读取当前工作目录的 `.env`。显式指定的文件必须存在。文件按行解析 `KEY=value`，支持整行注释，拒绝未知或重复键，不展开 shell 变量。相对路径从工作目录解析。两个源仅允许回环地址使用 HTTP。
 
-## 控制面和连接时序
+### 3. 确认就绪
 
-1. `GET /healthz` 返回 200 表示监听存活。`GET /readyz` 只在已验证世界且机器心跳有效、未排空时返回 200，否则为 503。启动先请求 C1 `GET /internal/rt/v1/world`，验证 `luohe-north`、规则 1、摘要格式、厘米边界、点位及出生点。生产信任认证响应中的原始 `mapId`。只在测试中按 C1 排版还原样本字节验算摘要。
-2. 每次启动生成新的 16 字节随机 `bootId`，以 32 位小写十六进制上报。C2 `POST /internal/rt/v1/heartbeat` 首次立即，随后每 10 秒一次，单个请求在途。启动临时失败按 1、2、4、8、10 秒上限加抖动重试。`INSTANCE_BUSY` 退避等待旧实例失效。时限从请求发出起算，内部调用超时 2 秒。成功心跳间隔达到 20 秒暂停接纳，单个授权满 30 秒未续期关闭。续期只影响本次列出的租约。核心重启或注销时按撤销列表清理。
-3. C3 线路列表与一次性票由 Node 提供。浏览器选线并加载同版地图后才领票，票有效 20 秒且不占座。Go 只升级精确 `/v1/ws`、唯一合法 Origin、子协议 `campus.rt.v1`，禁用压缩和查询参数。每个 TCP 来源握手桶 16 次/秒、突发 32，只认对端地址。全局最多 16 条待认证连接，8 次在途消费。代理后来源共享本机桶，外层代理按来访地址另做限频。
-4. 升级后 5 秒内唯一首帧为文本 `join`，精确字段 `t,v,ticket,mapId`。本机核对地图后只调用一次 C4 `POST /internal/rt/v1/consume`。内部请求携带 `Authorization: Bearer …` 和 `X-Campus-Node`，JSON 严查字段、重复键、大小、类型和尾随值，限制 16 KiB。核心给出的 `subject`、`lease` 只在内存中使用。授权结果回到时钟后复核连接、地图、实例、期限与容量。同主体只允许更大的 `grant` 替换，并分配新 `pid`。
-5. 文本上限分别为客户 512 B、服务端 1024 B。`welcome` 后先 `add` 再发含本人的全量快照。接收客户端 15 B 小端 MOVE，序号从 1 开始，按半区间比较，入口 20 帧/秒、突发 5。客户端正常上限 10 Hz。`warp` 和 `resync` 分别每秒最多一次。传送和纠正递增 `rev`，保留 `ack`，`reset` 后发全量。每 15 秒 Ping，45 秒无 Pong 关闭。
-6. 单写者按断开与撤销、接纳、控制、移动、门和可见性、广播顺序推进。使用未经偏移的脚底厘米坐标，只有二进制 Z 加减 20000。位移预算分水平与垂直，最多积累 300 ms 加一次 2 cm 量化余额。走跑 500 ms 无更新转静止。楼内异层隔离，进入和退出半径 60/68 m。门每秒开合 1.8，广播 Q8 值。校验基于轻量规则，无法证明完整网格碰撞、精确接地或业务权限。
-7. 每人每轮最多一批，头 9 B、每人 15 B、最大 969 B，按 `pid` 排序，至少每秒一次全量。慢端保留最多一份未发送位置和 256 条有序控制消息。覆盖时补最新全量，控制积压超限或写超时断开。日志每分钟仅输出房间汇总，无公开 profiling 端点。
+在另一终端执行以下命令。两个探针都使用 `GET`，响应体为空，观察 HTTP 状态码。
 
-## 错误与故障定位
+```sh
+curl -sS -o /dev/null -w 'healthz %{http_code}\n' http://127.0.0.1:8080/healthz
+curl -sS -o /dev/null -w 'readyz  %{http_code}\n' http://127.0.0.1:8080/readyz
+```
 
-| 现象或代码 | 处理 |
+`healthz 200` 表示 HTTP 监听器可用。`readyz 200` 表示房间已应用有效心跳、世界可用且未排空。**满员时就绪探针仍可返回 200**，请同时检查主站线路列表。首次启动时，核心可能比房间早一个时钟周期显示在线。
+
+需要第二条线路时，另备 `north-02` 的配置与密钥，将监听端口和主核心登记的 WebSocket 端口同时改为 `8081`，以独立进程启动。
+
+## 运行与调试
+
+### 按故障阶段定位
+
+默认日志写入标准错误流。先找 `starting` 和 `heartbeat accepted`，再检查 `control plane unavailable` 的 `code`。每分钟的 `room` 日志包含在线数，以及累计时钟次数、发送字节、拒绝、纠正和被覆盖的位置批次数。
+
+| 现象 | 检查与处理 |
 | --- | --- |
-| 探针存活但不就绪 | 核对两个源、核心可达性、系统 CA、登记 ID、密钥可读性和地图规则。日志仅记录归一化原因 |
-| `NODE_AUTH`、`UNKNOWN_SERVER`、`INSTANCE_BUSY` | 核对机器配对和旧进程。保持排空，禁止抢占活跃实例 |
-| `BAD_REQUEST`、`TOO_LARGE`、`BAD_MOVE` | 检查消息顺序、长度、脚底厘米、Z 偏移与代次。帧结构错误关 1002，过大 1009，持续违规 1008，内部故障 1011 |
-| `AUTH_REQUIRED`、`TICKET_INVALID`、`DENIED` | 4401 或 4403，回到业务端确认登录和权限，重新领票 |
-| `VERSION`、`MAP_MISMATCH` | 4409，核对发布摘要和协议。旧世界先排空，清空旧连接后换新 `bootId` |
-| 4410 | 同主体较新授权胜出，旧连接停止重连 |
-| `RATE_LIMIT` | 4429 或升级前 HTTP 429，检查频率、待认证并发和代理来源桶 |
-| `FULL`、`DRAINING`、`UNAVAILABLE` | 4503，满员先发 `FULL`。保留已加载资源并返回线路选择。正常离开用 1000 |
+| 启动即退出 | 检查工作目录、配置键、监听地址占用和服务用户对密钥文件的读取权限 |
+| `/healthz` 为 200，`/readyz` 持续为 503 | 检查核心内网路由、证书信任、世界版本与排空状态。`NODE_AUTH` 或 `UNKNOWN_SERVER` 需核对登记 ID 与配对密钥 |
+| `INSTANCE_BUSY` | 同一 ID 的旧进程仍在续期。先确认旧进程已退出，等待核心判定旧实例失效 |
+| 握手返回 403、429 或 503 | 依次核对原始 `Origin`、代理限流和节点就绪状态。确认反代保留 `Upgrade` 与 `Sec-WebSocket-Protocol` |
+| 关闭码 `4401` / `4403` / `4410` | 票据或授权失效、权限被拒或同账号被替换。回到主站核对会话，禁止复用旧票 |
+| `4409` / `MAP_MISMATCH` | 比对客户端与核心发布版本、`mapId` 和子协议，排空旧线路后再切换版本 |
+| `4429` / `4503` | 根据控制消息区分限流、满员、维护或上游不可用。满员时改选线路 |
+| 人物反复回弹或消失 | 检查脚底厘米坐标、Z 偏移、`rev`、楼层和可见半径。对照 `corrections` 与 `dropped` 的增量区分移动纠正和发送积压 |
 
-网络中断由客户端按带抖动的 1、2、4 秒最多三次重新领票。认证、替换、版本与满员错误不循环重连。Go 不保存跨进程姿态，也不重试超时的消费请求。
+浏览器可在开发者工具的网络面板检查 `/v1/ws` 的 `101` 响应、`welcome`、`add` 和首份 `0x82` 快照。连接每 15 秒发送 Ping，45 秒未收到 Pong 会关闭。不要将首帧、凭据、租约、Cookie 或未脱敏的网络记录粘贴到日志和工单。
 
-## 部署、排空和升级
+### 连接限制
 
-- 参照 [systemd 模板](deploy/campus-realtime@.service) 创建无登录权限的 `campus-rt` 用户，二进制放在 `/opt/campus-realtime/`，配置放在 `/etc/campus-realtime/<实例 ID>.env`。限制该用户访问业务目录。示例使用只读系统目录，服务名形如 `campus-realtime@north-01.service`。
-- [Nginx 示例](deploy/nginx.conf) 放入 `http` 上下文，替换证书、域名、端口。公网只开放 WSS `/v1/ws`，保留原 Origin，空闲超时 90 秒。健康探针留给内部监控。核心 `/internal/rt/v1/` 仅在受控网络提供，公网业务网关禁止转发。
-- 可在核心将线路标为维护，撤销维护后先核对世界再恢复。也可向 Go 发送 `SIGUSR1` 触发本进程单向排空，立即撤销就绪，后续心跳标记排空。当前玩家可继续到主动离开、撤权或停机。观察聚合在线数，排空后发 `SIGTERM` 或 `SIGINT`，停止升级、上报维护并关闭已升级连接，最长等待 10 秒。
-- 替换二进制前保留旧版和匹配的配置。等待核心确认旧实例已过期或管理员明确撤销，再用同 ID 启动新版并检查两项探针。若需回滚，重复排空流程并恢复兼容版本。第二条线路必须另配 ID、密钥、监听地址和反代。
+| 环节 | 默认行为 |
+| --- | --- |
+| 握手 | 每个 TCP 来源每秒 16 次，突发 32 次。反代后的连接共享代理地址，入口代理应按来访地址另做限频 |
+| 认证 | 每个进程最多 16 条待认证连接、8 次并发验票。内部 HTTP 响应体上限 16 KiB |
+| 消息 | 客户端帧上限 512 B，服务端文本帧上限 1024 B。移动限流每秒 20 帧，突发 5 帧。`warp` 和 `resync` 分别每秒最多一次 |
+| 断流 | 单次写入超时 2 秒。主项目客户端对可恢复的断线按约 1、2、4 秒加随机抖动重连，每次重新领票 |
 
-### 安装为系统服务
+### 单仓验证
 
-先完成上面的编译，创建 `campus-rt` 系统用户和组，将单线配置与密钥放在受限路径，确认服务用户可读。按模板使用 `%i` 选择线路，下面以 `north-01` 为例，配置文件为 `/etc/campus-realtime/north-01.env`。
+```sh
+go vet ./...
+go test -race -count=1 ./...
+go test -run '^$' -bench . -benchmem ./internal/wire ./internal/room
+go test -run '^$' -fuzz=FuzzDecode -fuzztime=15s ./internal/wire
+CAMPUS_LOAD=1 go test -v -count=1 -run '^TestCapacity$' ./internal/room
+CAMPUS_LOAD=1 go test -v -count=1 -run '^TestLoopbackLoad$' ./internal/transport
+```
+
+`TestCapacity` 使用模拟时钟测量房间计算，`TestLoopbackLoad` 使用真实回环 WebSocket 连接。两者的环境和结果分别记录在[验收记录](ACCEPTANCE.md)。持续集成入口见 [GitHub Actions](.github/workflows/go.yml)。
+
+### 主项目联调
+
+在已安装 Node.js 24.14+ 和 Chromium 的**主项目根目录**执行。首次使用前参照[浏览器准备](https://github.com/aadsw/luohe-north-campus/blob/main/docs/testing.md#浏览器准备)设置 `CHROME`，无 GPU 环境可额外设置 `QA_SOFTWARE=1`。
+
+```sh
+git submodule update --init -- Server/realtime
+npm ci
+npm run build
+cmp Review/campus-rt-v1.json Server/realtime/testdata/campus-rt-v1.json
+CGO_ENABLED=0 go -C Server/realtime build -buildvcs=false -trimpath -o campus-realtime ./cmd/rt
+export REALTIME_BIN="$PWD/Server/realtime/campus-realtime"
+npm run test:joint
+QA_TOUCH=1 node Review/joint.mjs --scene
+```
+
+[联合测试](https://github.com/aadsw/luohe-north-campus/blob/main/docs/testing.md#跨仓联调)自动创建临时核心、两条线路和隔离浏览器会话。只排查协议时运行 `node Review/joint.mjs`，只排查三维场景时运行 `node Review/joint.mjs --scene`。触屏模拟和真机验收分开记录。
+
+## 部署与升级
+
+1. **配置服务用户。** 创建无登录权限的 `campus-rt` 用户与组。将独立配置放在 `/etc/campus-realtime/north-01.env`。密钥使用服务用户独占的 `0400` 或受限组的 `0440` 权限，按线路分发，避免共享主站配置。
+2. **设置网络边界。** 按 [Nginx 模板](deploy/nginx.conf) 为每条线路设置独立的 WSS 主机，只公开 `/v1/ws`，保留 `Origin` 并移除 Cookie 和外来认证头。探针仅供内部访问。异机部署时由主核心主机上的受限 HTTPS 代理转发 `/internal/rt/v1/` 至回环地址，保留 `Authorization` 和 `X-Campus-Node`，不附加浏览器请求头或 `X-Real-IP`。
+3. **安装并启动。** [systemd 模板](deploy/campus-realtime@.service) 用实例名选择配置文件。下面的命令适用于首次安装，启动后核对探针与线路目录。
 
 ```sh
 sudo install -Dm755 campus-realtime /opt/campus-realtime/campus-realtime
 sudo install -Dm644 deploy/campus-realtime@.service /etc/systemd/system/campus-realtime@.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now campus-realtime@north-01.service
-sudo systemctl status campus-realtime@north-01.service
-curl -fsS http://127.0.0.1:8080/readyz
+sudo journalctl -u campus-realtime@north-01.service -n 30 --no-pager
 ```
 
-## 跨仓协作
+**升级、密钥轮换与回退。** 保留旧程序和配套配置。向目标实例发送 `SIGUSR1` 开始单向排空，确认 `/readyz` 转为 503，等待在线人数归零后再停机。`SIGTERM` 或 `SIGINT` 触发关闭流程。替换程序和配置后重新启动，等待旧实例过期并确认新实例就绪。回退时按同样顺序恢复兼容版本。
 
-服务改动先在本仓库提 PR，运行独立测试并合入 `main`。主项目再更新 `Server/realtime/` 的 Git 子模块指针，比对 `Review/campus-rt-v1.json` 与本仓库 `testdata/campus-rt-v1.json`，执行 `npm run test:joint` 并单独提交 PR。主站、账号和业务数据均保留在主项目。详见[主项目联调说明](https://github.com/aadsw/luohe-north-campus/blob/main/docs/testing.md#跨仓联调)。
+```sh
+sudo systemctl kill --kill-whom=main --signal=SIGUSR1 campus-realtime@north-01.service
+```
+
+## 源码导航
+
+| 模块 | 调试入口 |
+| --- | --- |
+| [cmd/rt](cmd/rt/main.go) · [config](internal/config/config.go) | 启动参数、配置加载、监听器、日志与系统信号 |
+| [core](internal/core/core.go) · [room/control.go](internal/room/control.go) | 内部 HTTP 请求、世界校验、心跳、退避与租约 |
+| [transport](internal/transport/server.go) | WebSocket 升级、读写、限流、保活和关闭码 |
+| [room](internal/room/room.go) · [motion](internal/room/motion.go) · [peer](internal/room/peer.go) | 房间时钟、移动约束、可见性和有界收发队列 |
+| [wire](internal/wire/) · [testdata](testdata/) | 二进制与 JSON 编解码、跨语言测试向量 |
+| [testkit](internal/testkit/mock.go) | 仅供测试使用的模拟核心和合成数据 |
+
+修改协议时同步更新两仓夹具。先在本仓库完成测试并合并 PR，再由主项目更新子模块指针、执行联调并单独合并。部署时按主项目固定的提交构建，避免不同线路使用不兼容的协议或地图规则。
