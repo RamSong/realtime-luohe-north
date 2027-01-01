@@ -74,7 +74,7 @@ func Load(path string) (c Config, err error) {
 	if e != nil || host != "" && host != "localhost" && net.ParseIP(host) == nil || !validPort(port) {
 		return c, errors.New("invalid LISTEN_ADDR")
 	}
-	if !origin(c.Origin) || !origin(c.Core) {
+	if !validOrigin(c.Origin, true) || !origin(c.Core) {
 		return c, errors.New("invalid ALLOWED_ORIGIN or CORE_ORIGIN")
 	}
 	c.Max, e = strconv.Atoi(v["MAX_PLAYERS"])
@@ -100,7 +100,11 @@ func Load(path string) (c Config, err error) {
 var label = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 
 func validPort(s string) bool { p, e := strconv.ParseUint(s, 10, 16); return e == nil && p != 0 }
-func origin(s string) bool {
+
+// Machine credentials may travel over HTTP only on loopback. The browser
+// origin is a separate, explicitly configured value checked during upgrade.
+func origin(s string) bool { return validOrigin(s, false) }
+func validOrigin(s string, browser bool) bool {
 	u, e := url.Parse(s)
 	if e != nil || u.User != nil || u.Hostname() == "" || s != u.Scheme+"://"+u.Host || strings.HasSuffix(u.Host, ":") || u.Port() != "" && !validPort(u.Port()) {
 		return false
@@ -117,7 +121,7 @@ func origin(s string) bool {
 			}
 		}
 	}
-	return u.Scheme == "https" || u.Scheme == "http" && (ip.IsLoopback() || host == "localhost")
+	return u.Scheme == "https" || u.Scheme == "http" && (browser || ip.IsLoopback() || host == "localhost")
 }
 func readKey(path string) (string, error) {
 	invalid := errors.New("invalid or unreadable NODE_KEY_FILE")
