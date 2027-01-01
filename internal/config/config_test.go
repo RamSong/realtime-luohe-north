@@ -36,7 +36,11 @@ SERVER_ID='north-02'
 	if e != nil || c.ID != "north-01" || c.Max != 64 {
 		t.Fatal("env override")
 	}
-	for k, values := range map[string][]string{"SERVER_ID": {"UPPER", "1a", "x_1", strings.Repeat("a", 33)}, "LISTEN_ADDR": {"any", "::", "localhost:65536"}, "LOG_LEVEL": {"other"}, "MAX_PLAYERS": {"0", "65", "3.1"}, "CORE_ORIGIN": {"https://site/", "https://u:p@h", "https://host:0", "http://example.org", "https://host?x", "https://host#", "https://host:99999", "https://*.test", "http://localhost.example.org"}} {
+	t.Setenv("ALLOWED_ORIGIN", "http://192.0.2.7:7321")
+	if c, e := Load(""); e != nil || c.Origin != "http://192.0.2.7:7321" {
+		t.Fatal("HTTP browser origin with custom port")
+	}
+	for k, values := range map[string][]string{"ALLOWED_ORIGIN": {"http://site/path", "http://host:0", "ws://host"}, "SERVER_ID": {"UPPER", "1a", "x_1", strings.Repeat("a", 33)}, "LISTEN_ADDR": {"any", "::", "localhost:65536"}, "LOG_LEVEL": {"other"}, "MAX_PLAYERS": {"0", "65", "3.1"}, "CORE_ORIGIN": {"https://site/", "https://u:p@h", "https://host:0", "http://example.org", "https://host?x", "https://host#", "https://host:99999", "https://*.test", "http://localhost.example.org"}} {
 		for _, v := range values {
 			t.Setenv(k, v)
 			if _, e := Load(""); e == nil {
