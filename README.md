@@ -78,6 +78,12 @@ sequenceDiagram
 
 ### 并发与同步
 
+主站保存账号、留言与图片。普通线路独立显示玩家。需要多条线路共享校园时，在参与的各节点设置 `SYNC_PLAYERS=true`，先升级支持 `POST /internal/rt/v1/presence` 的主核心和内部网关。各节点只上传本地房间已接受的姿态，主核心以租约、线路、启动代次和地图校验身份，返回其他参与线路的附近玩家。节点间无需直接连接。
+
+- 有人时每 150 毫秒交换一次最新状态，单个请求在途，清空房间时补发空集合。`v`、`bootId`、`mapId` 与心跳相同，`leases` 和 `poses` 按序对应。每行姿态为 `[x,y,z,yaw,pitch,motion,rev]`，厘米坐标无需 Z 偏移。
+- 回复 `v` 和 `people`，每人含 `subject`、`grant`、`name`、`pose`。主核心只保留最新快照，最多返回 64 人。接收方分配本地 PID，按楼层、距离、可见名额过滤。广播优先本地玩家，含本人最多 64 条。远端玩家不占本线席位，也不再转发。浏览器协议保持 `campus.rt.v1`。
+- 断流时主核心与节点各自淘汰超过 1.5 秒的快照，保留本地时钟和移动校验。设置 `false` 即可恢复独立线路。联调使用 `node Review/joint.mjs --shared`。共享房间时应使总人数不超过 64，以确保所有近邻可见。用户名与位置只用于实时显示。
+
 [房间主循环](internal/room/room.go)是玩家状态的唯一写入者。网络读写和核心请求在主循环之外完成。每 100 毫秒，房间先应用续期与撤销结果，移除失效连接，再处理入场、控制指令和移动，最后计算门开度、可见集合并广播。
 
 | 设计 | 实现与取舍 |
@@ -135,7 +141,7 @@ go test -count=1 -v -run '^TestT0' ./internal/transport
 
 在主项目中按[节点配置说明](https://github.com/aadsw/luohe-north-campus/blob/main/docs/operations.md#增减联机线路)启用 `REALTIME_ENABLED=true`，配置 `REALTIME_NODES_FILE`。每条线路使用独立 ID、监听地址、对外 WebSocket 地址和机器密钥。真实服务启动后需要核心确认世界参数并接受心跳，单独运行程序无法提供已授权的多人房间。
 
-本机联调可按下表配置第一条线路。主核心设置 `HOST=localhost`，浏览器从 `http://localhost:4186` 访问。WebSocket 用 `127.0.0.1`，避免浏览器把主站 Cookie 发给联机服务。只换端口无法隔离 Cookie。
+本机联调可按下表配置第一条线路。主核心设置 `HOST=localhost`，浏览器从 `http://localhost:4186` 访问。WebSocket 可以与主站共用主机名。新版主站把会话限定在 `/api/`，联机仅在 `/v1/ws` 接受一次性票据，握手忽略 Cookie 与外部认证头。仅在同一信任边界内共用主机，Cookie 没有端口隔离。
 
 | 主核心登记项 | Go 配置 | 本机示例 |
 | --- | --- | --- |
@@ -170,9 +176,10 @@ LOG_LEVEL=info
 | `CORE_ORIGIN` | 必填，主核心内部接口所在的源，不含 `/internal/rt/v1/`。验证系统 CA，拒绝重定向 |
 | `NODE_KEY_FILE` | 必填，最多 4096 字节的普通文件，内容为至少 32 个随机字节的无填充 Base64URL 编码，可带末尾换行 |
 | `MAX_PLAYERS` | `1–64`，默认 `32` |
+| `SYNC_PLAYERS` | `true` 开启跨线附近玩家同步，默认 `false` |
 | `LOG_LEVEL` | `debug`、`info`、`warn` 或 `error`，默认 `info` |
 
-配置优先级为进程变量、配置文件、默认值。省略 `--env-file` 时只尝试读取当前工作目录的 `.env`。显式指定的文件必须存在。文件按行解析 `KEY=value`，支持整行注释，拒绝未知或重复键，不展开 shell 变量。相对路径从工作目录解析。浏览器的 `ALLOWED_ORIGIN` 支持 HTTP 和 HTTPS，例如 `http://192.0.2.7:7321`。在可信网络中可用 `ws://192.0.2.8:9127/v1/ws`，使用与网站不同的主机隔离 Cookie。HTTPS 网页搭配 WSS。内部 `CORE_ORIGIN` 用于传递机器凭据，同机可填 `http://127.0.0.1:7321`，异机使用 HTTPS。
+配置优先级为进程变量、配置文件、默认值。省略 `--env-file` 时只尝试读取当前工作目录的 `.env`。显式指定的文件必须存在。文件按行解析 `KEY=value`，支持整行注释，拒绝未知或重复键，不展开 shell 变量。相对路径从工作目录解析。浏览器的 `ALLOWED_ORIGIN` 支持 HTTP 和 HTTPS，例如 `http://192.0.2.7:7321`。在可信网络中可用 `ws://192.0.2.8:9127/v1/ws`，允许同主机不同端口。HTTPS 网页搭配 WSS。内部 `CORE_ORIGIN` 用于传递机器凭据，同机可填 `http://127.0.0.1:7321`，异机使用 HTTPS。
 
 ### 3. 确认就绪
 
@@ -250,7 +257,7 @@ QA_TOUCH=1 node Review/joint.mjs --scene
 可直接运行 `./campus-realtime --env-file /path/to/line.env`，也可交给容器、进程管理器或系统服务。以下按运行环境选择，公网使用的 WSS 和内部 HTTPS 由可控的 TLS 入口提供。
 ### 公网入口与可选反向代理
 
-每条线路使用独立的 WSS 主机，例如 `wss://rt.example.org:9443/v1/ws`。可使用现有网关或托管平台，也可参考 [Nginx 模板](deploy/nginx.conf) 自建入口，按需修改监听端口、证书和上游。只公开 `/v1/ws`，保留 `Origin` 并移除 Cookie 和外来认证头。探针仅供内部访问。异机部署时由主核心主机上的受限 HTTPS 入口转发 `/internal/rt/v1/` 至回环地址，保留 `Authorization` 和 `X-Campus-Node`，不附加浏览器请求头或 `X-Real-IP`。
+线路可使用独立的 WSS 主机，例如 `wss://rt.example.org:9443/v1/ws`。可使用现有网关或托管平台，也可参考 [Nginx 模板](deploy/nginx.conf) 自建入口，按需修改监听端口、证书和上游。只公开 `/v1/ws`，保留 `Origin` 并移除 Cookie 和外来认证头。探针仅供内部访问。异机部署时由主核心主机上的受限 HTTPS 入口转发 `/internal/rt/v1/` 至回环地址，保留 `Authorization` 和 `X-Campus-Node`，不附加浏览器请求头或 `X-Real-IP`。
 
 ### 可选的 systemd 示例
 

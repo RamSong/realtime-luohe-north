@@ -61,6 +61,9 @@ func run(cfg config.Config) error {
 	var workers sync.WaitGroup
 	workers.Go(func() { r.Run(loop) })
 	workers.Go(func() { r.Control(loop, api) })
+	if cfg.Share {
+		workers.Go(func() { r.Share(loop, api) })
+	}
 	exited := make(chan error, 1)
 	go func() { exited <- srv.Serve(ln) }()
 	stats := time.NewTicker(time.Minute)

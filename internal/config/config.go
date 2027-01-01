@@ -18,12 +18,13 @@ import (
 
 type Config struct {
 	ID, Listen, Origin, Core, Key string
+	Share                         bool
 	Max                           int
 	Level                         slog.Level
 }
 
 func Load(path string) (c Config, err error) {
-	v := map[string]string{"SERVER_ID": "", "LISTEN_ADDR": "127.0.0.1:8080", "ALLOWED_ORIGIN": "", "CORE_ORIGIN": "", "NODE_KEY_FILE": "", "MAX_PLAYERS": "32", "LOG_LEVEL": "info"}
+	v := map[string]string{"SERVER_ID": "", "LISTEN_ADDR": "127.0.0.1:8080", "ALLOWED_ORIGIN": "", "CORE_ORIGIN": "", "NODE_KEY_FILE": "", "MAX_PLAYERS": "32", "LOG_LEVEL": "info", "SYNC_PLAYERS": "false"}
 	optional := path == ""
 	if optional {
 		path = ".env"
@@ -77,6 +78,10 @@ func Load(path string) (c Config, err error) {
 	if !validOrigin(c.Origin, true) || !origin(c.Core) {
 		return c, errors.New("invalid ALLOWED_ORIGIN or CORE_ORIGIN")
 	}
+	if v["SYNC_PLAYERS"] != "true" && v["SYNC_PLAYERS"] != "false" {
+		return c, errors.New("invalid SYNC_PLAYERS")
+	}
+	c.Share = v["SYNC_PLAYERS"] == "true"
 	c.Max, e = strconv.Atoi(v["MAX_PLAYERS"])
 	if e != nil || c.Max < 1 || c.Max > 64 {
 		return c, errors.New("invalid MAX_PLAYERS")
