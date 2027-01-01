@@ -107,6 +107,9 @@ func (s *Server) Shutdown(ctx context.Context) {
 	}
 }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Only a one-use ticket in the first frame authenticates a player.
+	r.Header.Del("Cookie")
+	r.Header.Del("Authorization")
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != "GET" || r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.RawPath != "" {
 		w.WriteHeader(400)

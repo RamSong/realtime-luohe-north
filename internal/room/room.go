@@ -17,6 +17,7 @@ type View struct {
 	Boot, MapID string
 	Last        time.Time
 	Leases      []string
+	Poses       []core.Position
 	Draining    bool
 	Limit       int
 }
@@ -53,23 +54,26 @@ type grantMark struct {
 	until time.Time
 }
 type Room struct {
-	ID         string
-	Max        int
-	Stats      Stats
-	Join       chan Admission
-	Renew      chan Renewal
-	fault      chan struct{}
-	invalid    atomic.Bool
-	localDrain atomic.Bool
-	view       atomic.Pointer[View]
-	state      View
-	world      core.Map
-	players    []*player
-	recent     map[string]grantMark
-	pid        uint16
-	tick       uint32
-	gate       float64
-	prev       time.Time
+	ID           string
+	Max          int
+	Stats        Stats
+	Join         chan Admission
+	Renew        chan Renewal
+	fault        chan struct{}
+	invalid      atomic.Bool
+	localDrain   atomic.Bool
+	view         atomic.Pointer[View]
+	incoming     atomic.Pointer[exchange]
+	visitors     []visitor
+	lastExchange time.Time
+	state        View
+	world        core.Map
+	players      []*player
+	recent       map[string]grantMark
+	pid          uint16
+	tick         uint32
+	gate         float64
+	prev         time.Time
 }
 
 func New(id string, maxPlayers int) *Room {
@@ -99,8 +103,10 @@ func (r *Room) Invalidate() {
 func (r *Room) publish() {
 	v := r.state
 	v.Leases = make([]string, len(r.players))
+	v.Poses = make([]core.Position, len(r.players))
 	for i, p := range r.players {
 		v.Leases[i] = p.auth.Lease
+		v.Poses[i] = core.PositionOf(p.Record)
 	}
 	r.view.Store(&v)
 }
@@ -114,6 +120,7 @@ func (r *Room) renewal(u Renewal, now time.Time) {
 			p.peer.Stop(4409, "MAP_MISMATCH")
 		}
 		clear(r.recent)
+		r.visitors = nil
 		r.gate = 0
 	}
 	r.world = u.Map
@@ -132,7 +139,7 @@ func (r *Room) renewal(u Renewal, now time.Time) {
 func (r *Room) nextPID() uint16 {
 	for {
 		r.pid = wire.NextRev(r.pid)
-		used := false
+		used := slices.ContainsFunc(r.visitors, func(v visitor) bool { return v.PID == r.pid })
 		for _, p := range r.players {
 			if _, visible := p.visible[r.pid]; p.PID == r.pid || visible {
 				used = true
@@ -245,7 +252,7 @@ func (r *Room) Step(now time.Time) {
 		r.advance(p, now)
 	}
 	r.players = slices.DeleteFunc(r.players, func(p *player) bool { return p.peer.Dead() })
-	target := false
+	target := r.project(now)
 	for i, p := range r.players {
 		target = target || triggers(p.Pose)
 		p.mask = 1 << i
@@ -302,6 +309,26 @@ func (r *Room) broadcast(p *player, now time.Time, gate byte, gateChanged bool) 
 			k++
 		}
 	}
+	var arrivals []visitor
+	for _, q := range r.visitors {
+		if n == len(all) {
+			break
+		}
+		_, was := p.visible[q.PID]
+		if q.PID == 0 || !nearby(p.Record, q.Record, was) {
+			continue
+		}
+		p.visible[q.PID] = r.tick
+		if !was || p.resync {
+			arrivals = append(arrivals, q)
+		}
+		all[n] = q.Record
+		n++
+		if q.dirty || !was {
+			delta[k] = q.Record
+			k++
+		}
+	}
 	var removed []uint16
 	for id, tick := range p.visible {
 		if tick != r.tick {
@@ -317,6 +344,9 @@ func (r *Room) broadcast(p *player, now time.Time, gate byte, gateChanged bool) 
 		if q != p && p.mask&(1<<i) != 0 && (p.resync || adds&(1<<i) != 0) {
 			p.text = append(p.text, wire.JSON(map[string]any{"t": "add", "pid": q.PID, "name": q.auth.Name}))
 		}
+	}
+	for _, v := range arrivals {
+		p.text = append(p.text, wire.JSON(map[string]any{"t": "add", "pid": v.PID, "name": v.name}))
 	}
 	send := p.full || k > 0 || gateChanged
 	if send || len(p.text) > 0 {
