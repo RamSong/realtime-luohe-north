@@ -131,6 +131,8 @@ go test -count=1 -v -run '^TestT0' ./internal/transport
 
 ### 1. 登记线路
 
+本机运行只需可执行文件和配套配置。端口可从 1–65535 中选择可用值，无需占用 80 或 443，也无需安装反向代理或系统服务。下文的 `4186`、`8080`、`8081` 仅为示例。
+
 在主项目中按[节点配置说明](https://github.com/aadsw/luohe-north-campus/blob/main/docs/operations.md#增减联机线路)启用 `REALTIME_ENABLED=true`，配置 `REALTIME_NODES_FILE`。每条线路使用独立 ID、监听地址、对外 WebSocket 地址和机器密钥。真实服务启动后需要核心确认世界参数并接受心跳，单独运行程序无法提供已授权的多人房间。
 
 本机联调可按下表配置第一条线路。主核心设置 `HOST=localhost`，浏览器从 `http://localhost:4186` 访问。WebSocket 用 `127.0.0.1`，避免浏览器把主站 Cookie 发给联机服务。只换端口无法隔离 Cookie。
@@ -183,7 +185,7 @@ curl -sS -o /dev/null -w 'readyz  %{http_code}\n' http://127.0.0.1:8080/readyz
 
 `healthz 200` 表示 HTTP 监听器可用。`readyz 200` 表示房间已应用有效心跳、世界可用且未排空。**满员时就绪探针仍可返回 200**，请同时检查主站线路列表。首次启动时，核心可能比房间早一个时钟周期显示在线。
 
-需要第二条线路时，另备 `north-02` 的配置与密钥，将监听端口和主核心登记的 WebSocket 端口同时改为 `8081`，以独立进程启动。
+如将主站改到 `http://localhost:7321`、Go 监听改到 `127.0.0.1:9127`，则本机直连时把 `ALLOWED_ORIGIN` 和 `CORE_ORIGIN` 都改为 `http://localhost:7321`，主核心登记的线路地址改为 `ws://127.0.0.1:9127/v1/ws`，探针同步改到 `9127`。公网入口与进程监听端口可以不同，浏览器使用对外的 WSS 地址。增加线路时另配 ID、密钥、地址和进程。
 
 ## 运行与调试
 
@@ -245,9 +247,14 @@ QA_TOUCH=1 node Review/joint.mjs --scene
 
 ## 部署与升级
 
-1. **配置服务用户。** 创建无登录权限的 `campus-rt` 用户与组。将独立配置放在 `/etc/campus-realtime/north-01.env`。密钥使用服务用户独占的 `0400` 或受限组的 `0440` 权限，按线路分发，避免共享主站配置。
-2. **设置网络边界。** 按 [Nginx 模板](deploy/nginx.conf) 为每条线路设置独立的 WSS 主机，只公开 `/v1/ws`，保留 `Origin` 并移除 Cookie 和外来认证头。探针仅供内部访问。异机部署时由主核心主机上的受限 HTTPS 代理转发 `/internal/rt/v1/` 至回环地址，保留 `Authorization` 和 `X-Campus-Node`，不附加浏览器请求头或 `X-Real-IP`。
-3. **安装并启动。** [systemd 模板](deploy/campus-realtime@.service) 用实例名选择配置文件。下面的命令适用于首次安装，启动后核对探针与线路目录。
+可直接运行 `./campus-realtime --env-file /path/to/line.env`，也可交给容器、进程管理器或系统服务。以下按运行环境选择，公网使用的 WSS 和内部 HTTPS 由可控的 TLS 入口提供。
+### 公网入口与可选反向代理
+
+每条线路使用独立的 WSS 主机，例如 `wss://rt.example.org:9443/v1/ws`。可使用现有网关或托管平台，也可参考 [Nginx 模板](deploy/nginx.conf) 自建入口，按需修改监听端口、证书和上游。只公开 `/v1/ws`，保留 `Origin` 并移除 Cookie 和外来认证头。探针仅供内部访问。异机部署时由主核心主机上的受限 HTTPS 入口转发 `/internal/rt/v1/` 至回环地址，保留 `Authorization` 和 `X-Campus-Node`，不附加浏览器请求头或 `X-Real-IP`。
+
+### 可选的 systemd 示例
+
+仅在选用 systemd 时，按 [systemd 模板](deploy/campus-realtime@.service) 创建 `campus-rt` 用户与组，将实例配置放在 `/etc/campus-realtime/north-01.env`。密钥文件使用服务用户独占的 `0400` 或受限组的 `0440` 权限。首次安装后核对探针与线路目录。
 
 ```sh
 sudo install -Dm755 campus-realtime /opt/campus-realtime/campus-realtime
@@ -257,7 +264,11 @@ sudo systemctl enable --now campus-realtime@north-01.service
 sudo journalctl -u campus-realtime@north-01.service -n 30 --no-pager
 ```
 
-**升级、密钥轮换与回退。** 保留旧程序和配套配置。向目标实例发送 `SIGUSR1` 开始单向排空，确认 `/readyz` 转为 503，等待在线人数归零后再停机。`SIGTERM` 或 `SIGINT` 触发关闭流程。替换程序和配置后重新启动，等待旧实例过期并确认新实例就绪。回退时按同样顺序恢复兼容版本。
+### 排空与回退
+
+保留旧程序和配套配置。向目标实例发送 `SIGUSR1` 开始单向排空，确认 `/readyz` 转为 503，等待在线人数归零后再停机。`SIGTERM` 或 `SIGINT` 触发关闭流程。替换程序和配置后重新启动，等待旧实例过期并确认新实例就绪。回退时按同样顺序恢复兼容版本。
+
+直接运行时可用 `kill -USR1 <进程号>`。使用 systemd 时可执行以下命令。
 
 ```sh
 sudo systemctl kill --kill-whom=main --signal=SIGUSR1 campus-realtime@north-01.service
