@@ -1,0 +1,17 @@
+.env
+*.env
+.env.*
+!.env.example
+/campus-realtime
+*.key
+*.pem
+*.ticket
+*.pprof
+*.log
+*.prof
+*.test
+*.out
+/tmp/
+/secrets/
+/tickets/
+/load-results/

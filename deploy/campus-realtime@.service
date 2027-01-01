@@ -1,0 +1,29 @@
+[Unit]
+Description=Campus realtime room %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=campus-rt
+Group=campus-rt
+WorkingDirectory=/opt/campus-realtime
+ExecStart=/opt/campus-realtime/campus-realtime --env-file /etc/campus-realtime/%i.env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=12
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
