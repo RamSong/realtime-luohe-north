@@ -1,5 +1,9 @@
 # Go 端验收记录
 
+## 加速移动与网络积压
+
+Go 1.27.3 执行 `go test -timeout 35s ./...` 通过。`TestSprintAfterStall` 按 9.6 m/s 的跑步速度构造 60 帧，分十批集中送达，逐批确认最新位置和代次。`TestSprintBurst` 通过回环 WebSocket 连发 40 帧，收到第 40 帧确认后继续发送第 41 帧，确认同一连接、同一代次继续同步。越界和无权飞行仍触发纠正。未做公网弱网或满载测试。下表的位移预算属于旧版记录。
+
 2027-01-01 本地开发版 `campus-realtime 0.1.0-dev`，协议 `campus.rt.v1`。所有联机证据来自合成身份和本机回环。命令见 [README](README.md) 和 [CI 配置](.github/workflows/go.yml)。
 
 | 交付 | 验证结果 |
