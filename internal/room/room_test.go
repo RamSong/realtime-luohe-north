@@ -184,43 +184,24 @@ func TestMotionAndWrap(t *testing.T) {
 	s.step()
 	pop(t, a, "error", "reset")
 }
-func TestBudget(t *testing.T) {
+func TestSprintAfterStall(t *testing.T) {
 	s := simulation(t, 2)
-	s.add(0)
+	a := s.add(0)
 	s.step()
-	p := s.r.players[0]
-	w := s.r.world.World
-	to := p.Pose
-	to.Motion = wire.Run
-	to.X += 295
-	if p.validate(w, to, s.now.Add(time.Hour)) {
-		t.Fatal("banked speed")
-	}
-	to.X = p.X + 98
-	if !p.validate(w, to, s.now.Add(100*time.Millisecond)) {
-		t.Fatal("legal run")
-	}
-	p.Pose = to
-	p.accepted = s.now.Add(100 * time.Millisecond)
-	to.X += 98
-	if p.validate(w, to, s.now.Add(200*time.Millisecond)) {
-		t.Fatal("repeated slack")
-	}
-	to = p.Pose
-	to.Motion = wire.Jump
-	to.Y += 40
-	if !p.validate(w, to, s.now.Add(200*time.Millisecond)) {
-		t.Fatal("jump")
-	}
-	p.Pose = to
-	to.Y += 55
-	if p.validate(w, to, s.now.Add(400*time.Millisecond)) {
-		t.Fatal("unbounded jump")
-	}
-	to.Motion = wire.Fall
-	to.Y -= 80
-	if !p.validate(w, to, s.now.Add(400*time.Millisecond)) {
-		t.Fatal("fall")
+	start := pop(t, a, "welcome").Records[0]
+	p := start.Pose
+	p.Motion = wire.Run
+	// At 9.6 m/s, six samples can cover 5.76 m between room ticks.
+	for seq := uint16(1); seq <= 60; seq++ {
+		p.X += 96
+		a.Move(wire.Move{Seq: seq, Rev: start.Rev, Pose: p})
+		if seq%6 == 0 {
+			s.step()
+			got := pop(t, a)
+			if got.Ack != seq || got.Records[0].Pose != p || got.Records[0].Rev != start.Rev {
+				t.Fatal("sprint did not keep the latest position")
+			}
+		}
 	}
 }
 func TestLayersGateAndHysteresis(t *testing.T) {

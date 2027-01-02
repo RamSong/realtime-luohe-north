@@ -397,6 +397,36 @@ func TestConsumeTimeoutNoRetry(t *testing.T) {
 		t.Fatal("retry or ghost")
 	}
 }
+func TestSprintBurst(t *testing.T) {
+	m := testkit.Start(t, first)
+	n := startNode(t, m, first, 2)
+	n.ready(t)
+	c := n.join(t, m.Ticket(first, "runner", 0))
+	p := welcome(t, c, first, 0).Records[0].Pose
+	p.Motion = wire.Run
+	// More than a full burst, then a regular update on the same connection.
+	for seq := uint16(1); seq <= 41; seq++ {
+		p.X += 96
+		b, err := (wire.Move{Seq: seq, Rev: 1, Pose: p}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		send(t, c, websocket.MessageBinary, b)
+		if seq < 40 {
+			continue
+		}
+		for {
+			s := expect(t, c, "snapshot").Snapshot
+			if s.Ack == seq {
+				if len(s.Records) != 1 || s.Records[0].Pose != p || s.Records[0].Rev != 1 {
+					t.Fatal("sprint position changed")
+				}
+				break
+			}
+		}
+	}
+}
+
 func TestT06PausedAndControl(t *testing.T) {
 	m := testkit.Start(t, first)
 	n := startNode(t, m, first, 32)

@@ -239,9 +239,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now()
 		if kind == websocket.MessageBinary {
-			if !moves.allow(now, 20, 5) {
-				p.Stop(4429, "RATE_LIMIT")
-				break
+			// Queued MOVE frames can arrive together after a network stall.
+			// Pace this reader only. Peer.Move coalesces them into one pose per tick.
+			const rate = 4 * wire.Hz
+			for !moves.allow(time.Now(), rate, 32) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second / rate):
+				}
 			}
 			m, err := wire.DecodeMove(b)
 			if err != nil || !p.Move(m) {

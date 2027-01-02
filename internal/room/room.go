@@ -41,8 +41,6 @@ type player struct {
 	auth                                 core.Grant
 	peer                                 *Peer
 	expires, accepted, lastBad, lastFull time.Time
-	budget                               budget
-	bad                                  int
 	ack                                  uint16
 	dirty, full, resync                  bool
 	text                                 [][]byte
@@ -207,8 +205,8 @@ func (r *Room) admit(a Admission, now time.Time) {
 	p := &player{
 		Record: wire.Record{PID: pid, Rev: 1, Pose: spawn, Layer: Layer(spawn)},
 		auth:   g, peer: peer, expires: a.Sent.Add(core.TTL), accepted: now,
-		budget: budget{horizontal: 2, vertical: 2}, visible: map[uint16]uint32{},
-		full: true, dirty: true,
+		visible: map[uint16]uint32{},
+		full:    true, dirty: true,
 	}
 	p.text = append(p.text, wire.JSON(map[string]any{"t": "welcome", "v": 1, "serverId": r.ID, "pid": pid, "hz": wire.Hz, "rev": 1, "canFly": g.Fly}))
 	r.players = append(r.players, p)
